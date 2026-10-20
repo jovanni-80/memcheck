@@ -179,6 +179,10 @@ class Config:
     }
 
     def validate(self):
+        # Collect every missing field instead of raising on the first one,
+        # so the person running the script can fix them all in one pass
+        # instead of re-running the script once per missing value.
+        problems = []
         for f in fields(self):
             value: ConfigValue = getattr(self, f.name)
             if not value.is_set:
@@ -192,13 +196,15 @@ class Config:
                     fixes.append(f"passing `{cli_flag} <value>` on the command line")
 
                 fix_text = " or ".join(fixes) if fixes else "providing a value for it"
-                err_msg = (
-                    f"Configuration is invalid: '{f.name}' has no value -- it "
-                    "wasn't set in git config, and automatic detection "
-                    f"either failed or isn't available for it. Fix this by "
-                    f"{fix_text}."
-                )
-                raise ConfigException(err_msg)
+                problems.append(f"  - '{f.name}': fix this by {fix_text}.")
+
+        if problems:
+            raise ConfigException(
+                "Configuration is invalid -- the following value(s) are "
+                "missing (not set in git config, and automatic detection "
+                "either failed or isn't available for them):\n"
+                + "\n".join(problems)
+            )
 
 
 def parse_arguments() -> Namespace:
