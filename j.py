@@ -1,45 +1,4 @@
 """
-jira_api - a tiny, dependency-free Jira REST API (v2) client.
-
-Targets Jira Server / Data Center (REST API v2). Works on Python 3.6+ using
-only the standard library. Mirrors the structure of gitlab.py.
-
-Currently supported:
-    * Issues (list via JQL / get, update fields, add/remove labels)
-    * Projects (get, list their issues)
-
-Pagination is intentionally not handled: list calls make a single request.
-
-Example:
-    from jira_api import Jira
-
-    jira = Jira("https://jira.example.com", token="<personal access token>")
-
-    for issue in jira.issues("OPS", jql="status = Open"):
-        print(issue.key, issue.summary, issue.labels)
-
-    jira.issue("OPS-123").add_label("needs-triage")
-
-Extending:
-    Subclass BaseResource and implement its abstract `_base` property (the
-    resource's API path, relative to /rest/api/2). Add navigation methods that
-    fetch JSON through `self._client.get_json(...)` /
-    `self._client.get_json_list(...)` and wrap it in the resource class you
-    want. Then add a getter on Jira if you want a top-level entry point. See
-    Project / Issue below, e.g.:
-
-        class Comment(BaseResource):
-            @property
-            def _base(self) -> str:
-                return f"/issue/{self.get('issue_key')}/comment/{self.get('id')}"
-
-        class MyIssue(Issue):
-            def comments(self) -> List[Comment]:
-                data = self._client.get_json_list(self._base + "/comment", items_key="comments")
-                items = [Comment(self._client, d) for d in data]
-                for c in items:
-                    c.attrs.setdefault("issue_key", self.key)
-                return items
 """
 
 import json
@@ -61,10 +20,8 @@ __all__ = [
 
 __version__ = "0.1.0"
 
-#: Any value that can appear in decoded JSON.
-JSONValue = Union[None, bool, int, float, str, List["JSONValue"], Dict[str, "JSONValue"]]
 #: A decoded JSON object as returned by the API.
-JSON = Dict[str, JSONValue]
+JSON = Dict[str, object]
 #: Query-string parameters; None values are dropped, lists are repeated.
 Params = Dict[str, Union[None, bool, int, float, str, Sequence[str]]]
 #: Anything that identifies a project: numeric id, "KEY", or a resource.
@@ -124,9 +81,9 @@ class Jira:
         method: str,
         path: str,
         params: Optional[Params] = None,
-        data: Optional[JSONValue] = None,
+        data: Optional[object] = None,
         raw: bool = False,
-    ) -> Tuple[JSONValue, HTTPMessage]:
+    ) -> Tuple[object, HTTPMessage]:
         """Perform a request and return (body, headers).
 
         `body` is decoded JSON (None for an empty response) unless `raw=True`,
@@ -172,7 +129,7 @@ class Jira:
         if raw:
             return response_text, response_headers
 
-        parsed: JSONValue = json.loads(response_text) if response_text else None
+        parsed: object = json.loads(response_text) if response_text else None
         return parsed, response_headers
 
     # -- JSON helpers ------------------------------------------------------ #
@@ -206,12 +163,12 @@ class Jira:
         text, _ = self.request("GET", path, params=params, raw=True)
         return str(text)
 
-    def post_json(self, path: str, data: JSONValue) -> JSON:
+    def post_json(self, path: str, data: object) -> JSON:
         """POST a JSON body; returns the response object ({} if empty)."""
         body, _ = self.request("POST", path, data=data)
         return _as_object(body, path)
 
-    def put_json(self, path: str, data: JSONValue) -> JSON:
+    def put_json(self, path: str, data: object) -> JSON:
         """PUT a JSON body; returns the response object ({} if empty)."""
         body, _ = self.request("PUT", path, data=data)
         return _as_object(body, path)
@@ -271,7 +228,7 @@ class Jira:
         self.put_json(f"/issue/{_normalize_ikey(issue)}", body)
 
 
-def _as_object(value: JSONValue, path: str) -> JSON:
+def _as_object(value: object, path: str) -> JSON:
     """Return `value` as a JSON object; None becomes {}."""
     if value is None:
         return {}
@@ -305,29 +262,27 @@ class BaseResource(ABC):
     """Abstract base class for all API objects.
 
     Wraps the raw JSON dict returned by Jira. Fields are available as
-    attributes (`project.name`) or items (`project["name"]`); the full dict is
-    in `.attrs`. Subclasses must implement `_base` (the resource's API path),
+    attributes (`project.lead`) or items (`project["lead"]`); the full dict is
+    in `.attrs`. Typed properties on subclasses take precedence. Subclasses must implement `_base` (the resource's API path),
     which `refresh()` uses, and add navigation methods (e.g. `project.issues()`).
     """
 
-    #: Attribute used for repr / equality. Override in subclasses if needed.
+    #: Attribute shown by repr. Override in subclasses if needed.
     _id_attr = "id"
 
     _client: Jira
     attrs: JSON
 
     def __init__(self, client: Jira, attrs: Optional[JSON]) -> None:
-        # use object.__setattr__ to avoid any future __setattr__ overrides
-        object.__setattr__(self, "_client", client)
-        initial: JSON = dict(attrs) if attrs is not None else {}
-        object.__setattr__(self, "attrs", initial)
+        self._client = client
+        self.attrs = dict(attrs) if attrs is not None else {}
 
     @property
     @abstractmethod
     def _base(self) -> str:
         """API path of this resource, e.g. "/issue/ABC-1"."""
 
-    def __getattr__(self, name: str) -> JSONValue:
+    def __getattr__(self, name: str) -> object:
         # only called when normal lookup fails -> fall back to JSON fields
         if name == "attrs":  # not set yet (e.g. during copy/unpickle)
             raise AttributeError(name)
@@ -335,10 +290,10 @@ class BaseResource(ABC):
             return self.attrs[name]
         raise AttributeError(f"{type(self).__name__} has no attribute {name!r}")
 
-    def __getitem__(self, key: str) -> JSONValue:
+    def __getitem__(self, key: str) -> object:
         return self.attrs[key]
 
-    def get(self, key: str, default: JSONValue = None) -> JSONValue:
+    def get(self, key: str, default: object = None) -> object:
         return self.attrs.get(key, default)
 
     def to_dict(self) -> JSON:
@@ -356,19 +311,6 @@ class BaseResource(ABC):
         """Re-fetch this resource from the server, updating attrs in place."""
         self.attrs.update(self._client.get_json(self._base))
 
-    def __eq__(self, other: object) -> bool:
-        return (
-            isinstance(other, BaseResource)
-            and type(self) is type(other)
-            and self.attrs.get(self._id_attr) == other.attrs.get(self._id_attr)
-        )
-
-    def __ne__(self, other: object) -> bool:
-        return not self == other
-
-    def __hash__(self) -> int:
-        return hash((type(self).__name__, self.attrs.get(self._id_attr)))
-
     def __repr__(self) -> str:
         return (
             f"<{type(self).__name__} {self._id_attr}={self.attrs.get(self._id_attr)!r}>"
@@ -381,6 +323,10 @@ class Project(BaseResource):
     @property
     def key(self) -> str:
         return str(self.attrs.get("key", ""))
+
+    @property
+    def name(self) -> str:
+        return str(self.attrs.get("name", ""))
 
     @property
     def project_key(self) -> Optional[str]:
@@ -408,8 +354,9 @@ class Project(BaseResource):
 class Issue(BaseResource):
     """A Jira issue.
 
-    Entries of `issue.fields` are also exposed as attributes, so
-    `issue.summary` is shorthand for `issue.fields["summary"]`.
+    Common values have typed properties (`key`, `summary`, `labels`). Other
+    entries of `fields` are also exposed as attributes, so
+    `issue.customfield_10010` is shorthand for `issue.field("customfield_10010")`.
     """
 
     _id_attr = "key"
@@ -422,6 +369,10 @@ class Issue(BaseResource):
     def fields(self) -> JSON:
         fields = self.attrs.get("fields")
         return fields if isinstance(fields, dict) else {}
+
+    @property
+    def summary(self) -> str:
+        return str(self.fields.get("summary") or "")
 
     @property
     def project_key(self) -> Optional[str]:
@@ -442,15 +393,19 @@ class Issue(BaseResource):
     def _base(self) -> str:
         return f"/issue/{_normalize_ikey(self)}"
 
-    def __getattr__(self, name: str) -> JSONValue:
+    def __getattr__(self, name: str) -> object:
+        # top-level JSON keys first, then entries of `fields`
         if name == "attrs":  # not set yet (e.g. during copy/unpickle)
             raise AttributeError(name)
         if name in self.attrs:
             return self.attrs[name]
-        fields = self.attrs.get("fields")
-        if isinstance(fields, dict) and name in fields:
-            return fields[name]
+        if name in self.fields:
+            return self.fields[name]
         raise AttributeError(f"{type(self).__name__} has no attribute {name!r}")
+
+    def field(self, name: str, default: object = None) -> object:
+        """Value of one entry in `fields`, e.g. issue.field("customfield_10010")."""
+        return self.fields.get(name, default)
 
     def update(self, fields: Optional[JSON] = None, update: Optional[JSON] = None) -> None:
         """Edit this issue; see `Jira.update_issue`. Call refresh() afterwards
@@ -459,20 +414,20 @@ class Issue(BaseResource):
 
     def add_label(self, *labels: str) -> None:
         """Add one or more labels, keeping existing ones."""
-        ops: List[JSONValue] = [{"add": label} for label in labels]
+        ops: List[object] = [{"add": label} for label in labels]
         self.update(update={"labels": ops})
         current = self.labels
         self._set_local_labels(current + [label for label in labels if label not in current])
 
     def remove_label(self, *labels: str) -> None:
         """Remove one or more labels."""
-        ops: List[JSONValue] = [{"remove": label} for label in labels]
+        ops: List[object] = [{"remove": label} for label in labels]
         self.update(update={"labels": ops})
         self._set_local_labels([label for label in self.labels if label not in labels])
 
     def _set_local_labels(self, labels: List[str]) -> None:
         fields = self.fields
-        new_labels: List[JSONValue] = list(labels)
+        new_labels: List[object] = list(labels)
         fields["labels"] = new_labels
         self.attrs["fields"] = fields
 
