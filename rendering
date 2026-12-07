@@ -1,0 +1,182 @@
+#!/usr/bin/env python3.11
+import curses
+from abc import ABC, abstractmethod
+from collections import defaultdict
+from dataclasses import dataclass
+from enum import Enum
+from typing import Deque, Dict, List, Tuple
+
+# ...
+
+# ===========================
+# Rendering
+# ===========================
+class BaseRenderer(ABC):
+    @abstractmethod
+    def on_line(self, source: str, stream: str, line: str): ...
+
+    @abstractmethod
+    def run(self, app: Application): ...
+
+
+class TextRenderer(BaseRenderer):
+    def on_line(self, source: str, stream: str, line: str):
+        print(f"[{source}:{stream}] {line}", flush=True)
+
+    def run(self, app: Application):
+        while not app.finished:
+            app.process_streams(timeout=0.5)
+
+
+class MenuAction(Enum):
+    NONE = 0
+    QUIT = 1
+    RESIZE = 2
+
+
+@dataclass(frozen=True)
+class Coordinate:
+    """Curses uses (y,x) coordinates with top-left origin"""
+
+    y: int
+    x: int
+
+
+@dataclass(frozen=True)
+class Pane:
+    height: int
+    width: int
+    title: str
+    contents: List[str]
+
+    def render(self, stdscr: curses.window, origin: Coordinate):
+        try:
+            window = stdscr.derwin(self.height, self.width, origin.y, origin.x)
+            window.box()
+
+            # add title
+            window.addnstr(0, 2, f" {self.title} ", self.width - 4, curses.A_BOLD)
+
+            # sides of box each take up one width
+            inner_height = self.height - 2
+            inner_width = self.width - 2
+
+            for row, line in enumerate(self.contents[-inner_height:]):
+                text = line.replace("\t", "    ")
+                window.addnstr(row + 1, 1, text, inner_width)
+
+        except curses.error as e:
+            print(f"{e}")
+            # pass
+
+
+class CursesRenderer(BaseRenderer):
+    def __init__(self, max_lines: int = 1000) -> None:
+        self._lines: Dict[str, Deque[tuple[str, str]]] = defaultdict(
+            lambda: Deque(maxlen=max_lines)
+        )
+        self._streams: Dict[str, set] = defaultdict(set)
+        self._sources: List[str] = []
+
+    def _not_enought_space(self, stdscr: curses.window) -> bool:
+        total_panes: int = len(self._sources)
+        window_height, window_width = stdscr.getmaxyx()
+        pane_width: int = window_width // total_panes
+
+        # window too small to render
+        MIN_HEIGHT: int = 3
+        MIN_WIDTH_PER_PANE: int = 6
+        not_enough_space: bool = (
+            window_height < MIN_HEIGHT or pane_width < MIN_WIDTH_PER_PANE
+        )
+        return not_enough_space
+
+    def _get_panes(self, stdscr: curses.window) -> List[Tuple[Pane, Coordinate]]:
+        """Return list of pane and location to place that pane, one pane per source."""
+        total_panes: int = len(self._sources)
+        window_height, window_width = stdscr.getmaxyx()
+        max_pane_width: int = window_width // total_panes
+
+        pane_origin_pairs: List[Tuple[Pane, Coordinate]] = []
+
+        # pane for each source
+        for source_idx, source in enumerate(self._sources):
+            left_offset = source_idx * max_pane_width
+            pane_width = (
+                max_pane_width
+                if source_idx < total_panes - 1
+                else window_width - left_offset
+            )
+
+            pane = Pane(window_height, pane_width, source, self._get_lines(source))
+            pane_origin = Coordinate(1, left_offset)
+
+            pane_origin_pairs.append((pane, pane_origin))
+
+        return pane_origin_pairs
+
+    def _get_lines(self, source: str):
+        """Get latest lines from stream for pane."""
+        if source == "":
+            return []
+
+        return ["test", "test2"]
+
+    def _render(self, stdscr: curses.window):
+        """Render TUI (panes)."""
+        stdscr.erase()
+
+        if self._not_enought_space(stdscr):
+            stdscr.refresh()
+            return
+
+        panes_to_render: List[Tuple[Pane, Coordinate]] = self._get_panes(stdscr)
+
+        for pane, position in panes_to_render:
+            pane.render(stdscr, position)
+
+        stdscr.refresh()
+
+    def _get_action(self, input_char: int) -> MenuAction:
+        if input_char == curses.KEY_RESIZE:
+            return MenuAction.RESIZE
+        elif (
+            input_char == ord("q") or input_char == ord("Q") or input_char == 27
+        ):  # ESCAPE
+            return MenuAction.QUIT
+        return MenuAction.NONE
+
+    def _loop(self, stdscr: curses.window, app: Application) -> None:
+        curses.noecho()
+        curses.cbreak()
+        curses.curs_set(0)
+        curses.set_escdelay(25)
+        stdscr.keypad(True)
+        stdscr.timeout(50)
+
+        # rendering loop
+        while True:
+            try:
+                self._render(stdscr)
+            except ValueError:
+                pass
+
+            user_input: int = stdscr.getch()
+
+            while user_input != -1:
+                action: MenuAction = self._get_action(user_input)
+
+                if action == MenuAction.RESIZE:
+                    curses.update_lines_cols()
+                elif action == MenuAction.QUIT:
+                    return
+
+                user_input = stdscr.getch()
+
+    def on_line(self, source: str, stream: str, line: str):
+        self._lines[source].append((stream, line))
+        self._streams[source].add(stream)
+
+    def run(self, app: Application):
+        self._sources = [service.name for service in app.services]
+        curses.wrapper(self._loop, app)
