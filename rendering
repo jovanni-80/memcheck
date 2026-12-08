@@ -8,6 +8,62 @@ from typing import Deque, Dict, List, Tuple
 
 # ...
 
+def _follow(
+    self,
+    path: str,
+    poll_interval: float = 0.2,
+    from_start: bool = True,
+) -> Iterator[str]:
+    def same_file(f: TextIO) -> bool:
+        try:
+            current = os.stat(path)
+        except FileNotFoundError:
+            return False                    # rotated away; new file not created yet
+        opened = os.fstat(f.fileno())
+        return (current.st_dev, current.st_ino) == (opened.st_dev, opened.st_ino)
+
+    seek_end = not from_start
+    while not self.stop.is_set():
+        # wait for the file to exist
+        while not os.path.exists(path):
+            if self.stop.wait(poll_interval):
+                return
+        try:
+            f = open(path, "r", errors="replace")
+        except FileNotFoundError:
+            continue                        # removed between exists() and open()
+
+        with f:
+            if seek_end:
+                f.seek(0, os.SEEK_END)
+            seek_end = False                # any later file is new: read it from the start
+
+            buf = ""
+            while not self.stop.is_set():
+                chunk = f.readline()
+                if chunk:
+                    buf += chunk
+                    if buf.endswith("\n"):
+                        yield buf
+                        buf = ""
+                    continue
+
+                # no new data: has the file been replaced or truncated?
+                if not same_file(f):
+                    rest = f.read()         # take anything written before rotation
+                    if rest:
+                        buf += rest
+                        for line in buf.splitlines(keepends=True):
+                            yield line
+                    break                   # reopen the new file
+                if os.path.getsize(path) < f.tell():
+                    f.seek(0)               # truncated in place
+                    buf = ""
+                    continue
+
+                if self.stop.wait(poll_interval):
+                    return
+
 # ===========================
 # Rendering
 # ===========================
